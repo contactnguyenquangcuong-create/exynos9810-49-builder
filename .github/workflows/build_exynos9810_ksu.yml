@@ -1,0 +1,220 @@
+name: Build Exynos 9810 Clean + KernelSU/SUSFS Kernels (4.9.337)
+
+on:
+  workflow_dispatch:
+    inputs:
+      codenames:
+        description: "Comma-separated codenames or 'all' (crownlte,star2lte,starlte)"
+        required: false
+        default: "all"
+      variants:
+        description: "Comma-separated variants or 'all' (magisk,ksu)"
+        required: false
+        default: "all"
+      localversion:
+        description: "Clean Samsung-style LOCALVERSION for KSU (magisk uses -27160292-g8a4e2c1)"
+        required: false
+        default: "-27160292"
+
+env:
+  KERNEL_REPO: https://github.com/ExyHyperBrick/android_kernel_samsung_exynos9810.git
+  KERNEL_COMMIT: 248781804dede4a50997381973986c1ac48afa97
+  KSU_REPO: https://github.com/tiann/KernelSU.git
+  KSU_TAG: v1.0.3
+  KSU_REVERT_COMMIT: 898e9d4f8ca9b2f46b0c6b36b80a872b5b88d899
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  SUSFS_BRANCH: kernel-4.9
+  CLANG_VERSION: clang-r487747c
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-14.0.0_r74/clang-r487747c.tar.gz
+  KBUILD_BUILD_USER: dpi
+  KBUILD_BUILD_HOST: SWDH961
+  KBUILD_BUILD_TIMESTAMP: "Thu Jul 10 17:12:42 CEST 2025"
+  ARCH: arm64
+  SUBARCH: arm64
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: magisk
+            codename: crownlte
+            defconfig: exynos9810-crownlte_defconfig
+          - variant: magisk
+            codename: star2lte
+            defconfig: exynos9810-star2lte_defconfig
+          - variant: magisk
+            codename: starlte
+            defconfig: exynos9810-starlte_defconfig
+          - variant: ksu
+            codename: crownlte
+            defconfig: exynos9810-crownlte_defconfig
+          - variant: ksu
+            codename: star2lte
+            defconfig: exynos9810-star2lte_defconfig
+          - variant: ksu
+            codename: starlte
+            defconfig: exynos9810-starlte_defconfig
+
+    steps:
+      - name: Check target filter
+        id: filter
+        shell: bash
+        run: |
+          req_c="${{ github.event.inputs.codenames || 'all' }}"
+          req_v="${{ github.event.inputs.variants || 'all' }}"
+          ok_c=false
+          ok_v=false
+          if [[ "$req_c" == "all" || ",$req_c," == *",${{ matrix.codename }},"* ]]; then ok_c=true; fi
+          if [[ "$req_v" == "all" || ",$req_v," == *",${{ matrix.variant }},"* ]]; then ok_v=true; fi
+          if [[ "$ok_c" == "true" && "$ok_v" == "true" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout CI scripts
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison cpio curl flex git kmod libelf-dev libssl-dev make patch zip \
+            python3 python-is-python3 tar xz-utils zlib1g-dev device-tree-compiler \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+      - name: Restore AOSP Clang 17.0.2 (r487747c) cache
+        if: steps.filter.outputs.run == 'true'
+        id: cache-clang
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/toolchain/${{ env.CLANG_VERSION }}
+          key: aosp-${{ env.CLANG_VERSION }}-android-14.0.0_r74-linux-x86
+
+      - name: Download AOSP Clang 17.0.2 (r487747c)
+        if: steps.filter.outputs.run == 'true' && steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/toolchain/${{ env.CLANG_VERSION }}"
+          curl -fSL --retry 3 "${{ env.CLANG_URL }}" \
+            | tar -xz -C "${{ runner.temp }}/toolchain/${{ env.CLANG_VERSION }}"
+          "${{ runner.temp }}/toolchain/${{ env.CLANG_VERSION }}/bin/clang" --version
+
+      - name: Save AOSP Clang 17.0.2 (r487747c) cache
+        if: steps.filter.outputs.run == 'true' && steps.cache-clang.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/toolchain/${{ env.CLANG_VERSION }}
+          key: aosp-${{ env.CLANG_VERSION }}-android-14.0.0_r74-linux-x86
+
+      - name: Fetch pinned Exynos 9810 4.9.337 (and KSU/SUSFS when variant=ksu)
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          git config --global user.name "builder"
+          git config --global user.email "builder@local"
+          git clone --branch lineage-21 --depth=30 "$KERNEL_REPO" kernel-src
+          git -C kernel-src checkout "$KERNEL_COMMIT"
+          git -C kernel-src log -1 --oneline
+
+          if [[ "${{ matrix.variant }}" == "ksu" ]]; then
+            git clone --branch "$KSU_TAG" --depth=250 "$KSU_REPO" kernel-src/KernelSU
+            git -C kernel-src/KernelSU revert --no-commit "$KSU_REVERT_COMMIT"
+
+            git clone --branch "$SUSFS_BRANCH" --depth=1 "$SUSFS_REPO" susfs4ksu
+            git -C susfs4ksu log -1 --oneline
+          fi
+
+      - name: Apply kernel patches (${{ matrix.variant }})
+        if: steps.filter.outputs.run == 'true'
+        env:
+          BENCH_PKG: ${{ secrets.BENCH_PKG }}
+        run: |
+          if [[ "${{ matrix.variant }}" == "ksu" ]]; then
+            python3 scripts/apply_ksu_susfs.py \
+              --mode ksu \
+              --kernel-root kernel-src \
+              --ksu-dir kernel-src/KernelSU \
+              --susfs-dir susfs4ksu \
+              --defconfig "${{ matrix.defconfig }}" \
+              --localversion "${{ github.event.inputs.localversion || '-27160292' }}"
+          else
+            python3 scripts/apply_ksu_susfs.py \
+              --mode magisk \
+              --kernel-root kernel-src \
+              --defconfig "${{ matrix.defconfig }}" \
+              --localversion "-27160292-g8a4e2c1"
+          fi
+
+      - name: Configure & compile ARM64 Image (${{ matrix.variant }}-${{ matrix.codename }})
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          export PATH="${{ runner.temp }}/toolchain/${{ env.CLANG_VERSION }}/bin:$PATH"
+          OUT_DIR="${{ github.workspace }}/out_${{ matrix.variant }}_${{ matrix.codename }}"
+          mkdir -p "$OUT_DIR"
+
+          MAKE_ARGS=(
+            O="$OUT_DIR"
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            READELF=llvm-readelf
+            STRIP=llvm-strip
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            KBUILD_BUILD_USER="$KBUILD_BUILD_USER"
+            KBUILD_BUILD_HOST="$KBUILD_BUILD_HOST"
+            KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP"
+          )
+
+          make -C kernel-src "${MAKE_ARGS[@]}" "${{ matrix.defconfig }}"
+          make -C kernel-src "${MAKE_ARGS[@]}" olddefconfig
+
+          if [[ "${{ matrix.variant }}" == "ksu" ]]; then
+            grep -E '^CONFIG_(KSU|KSU_SUSFS|KSU_SUSFS_SUS_MOUNT|KSU_SUSFS_TRY_UMOUNT|KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG|KSU_SUSFS_SUS_PATH|KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS)=y' "$OUT_DIR/.config"
+          fi
+
+          # Generate clean stock_ikconfig for /proc/config.gz (zero CONFIG_KSU/SUSFS/ies leak, matches LOCALVERSION)
+          grep -Ev '^#?[[:space:]]*CONFIG_KSU' "$OUT_DIR/.config" > kernel-src/arch/arm64/configs/stock_ikconfig
+
+          make -C kernel-src -j"$(nproc)" "${MAKE_ARGS[@]}" Image
+
+          IMG="$OUT_DIR/arch/arm64/boot/Image"
+          test -s "$IMG"
+          ls -lh "$IMG"
+          strings "$IMG" | grep -m1 "Linux version " | tee "$OUT_DIR/banner.txt"
+
+          if grep -iE 'krazey|meme|-ies-|exybrick|lineage|dirty' "$OUT_DIR/banner.txt"; then
+            echo "ERROR: Leak string in kernel banner!" >&2
+            exit 1
+          fi
+
+          if [[ "${{ matrix.variant }}" == "ksu" && "${{ matrix.codename }}" == "crownlte" ]]; then
+            cp susfs4ksu/ksu_module_susfs/tools/ksu_susfs_arm64 "$OUT_DIR/ksu_susfs_arm64"
+            (cd susfs4ksu/ksu_module_susfs && zip -r9 "$OUT_DIR/ksu_module_susfs.zip" .)
+          fi
+
+      - name: Upload compiled ARM64 Image (${{ matrix.variant }}-${{ matrix.codename }})
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ matrix.variant }}-${{ matrix.codename }}
+          path: |
+            out_${{ matrix.variant }}_${{ matrix.codename }}/arch/arm64/boot/Image
+            out_${{ matrix.variant }}_${{ matrix.codename }}/.config
+            out_${{ matrix.variant }}_${{ matrix.codename }}/banner.txt
+            out_${{ matrix.variant }}_${{ matrix.codename }}/ksu_susfs_arm64
+            out_${{ matrix.variant }}_${{ matrix.codename }}/ksu_module_susfs.zip
+          retention-days: 14
