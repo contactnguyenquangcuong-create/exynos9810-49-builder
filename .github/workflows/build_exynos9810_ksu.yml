@@ -141,13 +141,13 @@ jobs:
               --ksu-dir kernel-src/KernelSU \
               --susfs-dir susfs4ksu \
               --defconfig "${{ matrix.defconfig }}" \
-              --localversion "${{ github.event.inputs.localversion || '-27160292' }}"
+              --localversion="${{ github.event.inputs.localversion || '-27160292' }}"
           else
             python3 scripts/apply_ksu_susfs.py \
               --mode magisk \
               --kernel-root kernel-src \
               --defconfig "${{ matrix.defconfig }}" \
-              --localversion "-27160292-g8a4e2c1"
+              --localversion="-27160292-g8a4e2c1"
           fi
 
       - name: Configure & compile ARM64 Image (${{ matrix.variant }}-${{ matrix.codename }})
